@@ -16,3 +16,6 @@ Open this folder in Android Studio (Giraffe or newer), allow Gradle sync, then B
 
 ## Important testing before daily use
 Test with small and large photos/videos, multiple selection, a file with a duplicate name, a revoked/unavailable source URI, and each file manager. Verify that the copies appear in `Download/<folder>` and in the gallery. Source-app attribution varies by sender, Android version, and sharing route, so the fallback folder may be used.
+
+
+Build is automated with GitHub Actions. The generated debug APK is published as the `SaveCopy-debug-apk` workflow artifact.
