@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.view.Gravity
@@ -68,20 +69,33 @@ class MainActivity : Activity() {
         if (intent == null || busy) return
         val action = intent.action
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
         val uris = linkedSetOf<Uri>()
-        intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { uris.add(it) }
-        intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.forEach { uris.add(it) }
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)?.let { uris.add(it) }
+            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)?.forEach { uris.add(it) }
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { uris.add(it) }
+            @Suppress("DEPRECATION")
+            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.forEach { uris.add(it) }
+        }
+
         intent.clipData?.let { clip ->
             for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let { uris.add(it) }
         }
+
         if (uris.isEmpty()) {
             status.text = "No se recibió ningún archivo. Intenta compartirlo de nuevo."
             return
         }
+
         val folder = sourceFolder()
         busy = true
         progress.visibility = ProgressBar.VISIBLE
         status.text = "Copiando ${uris.size} archivo(s)… No cierres la aplicación."
+
         worker.execute {
             val results = uris.map { uri -> copyOne(uri, folder) }
             runOnUiThread {
@@ -102,12 +116,20 @@ class MainActivity : Activity() {
     }
 
     private fun sourceFolder(): String {
-        val intentRef = runCatching { intent.getParcelableExtra<Uri>(Intent.EXTRA_REFERRER)?.host }.getOrNull()
-            ?: runCatching { intent.getStringExtra(Intent.EXTRA_REFERRER_NAME)?.substringAfter("//")?.substringBefore('/') }.getOrNull()
+        val intentRef = runCatching {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra<Uri>(Intent.EXTRA_REFERRER)?.host
+        }.getOrNull()
+            ?: runCatching {
+                intent.getStringExtra(Intent.EXTRA_REFERRER_NAME)
+                    ?.substringAfter("//")?.substringBefore('/')
+            }.getOrNull()
+
         val ref = intentRef
             ?: runCatching { referrer?.host }.getOrNull()
             ?: runCatching { callingPackage }.getOrNull()
             ?: "Compartido"
+
         val label = when {
             ref.contains("cx", true) -> "CX Explorer"
             ref.contains("nbu.files", true) || ref.contains("google", true) -> "Google Files"
@@ -125,30 +147,47 @@ class MainActivity : Activity() {
         var displayName = "archivo"
         return try {
             val resolver = contentResolver
-            val metadata = resolver.query(source, arrayOf("_display_name", "_size"), null, null, null)?.use { c ->
-                if (c.moveToFirst()) Pair(
-                    c.getColumnIndex("_display_name").takeIf { it >= 0 }?.let(c::getString) ?: "archivo",
-                    c.getColumnIndex("_size").takeIf { it >= 0 }?.let(c::getLong) ?: -1L
-                ) else null
+
+            var originalName = source.lastPathSegment ?: "archivo"
+            var originalSize = -1L
+
+            resolver.query(source, arrayOf("_display_name", "_size"), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val nameIdx = c.getColumnIndex("_display_name")
+                    if (nameIdx >= 0 && !c.isNull(nameIdx)) {
+                        originalName = c.getString(nameIdx) ?: originalName
+                    }
+                    val sizeIdx = c.getColumnIndex("_size")
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) {
+                        originalSize = c.getLong(sizeIdx)
+                    }
+                }
             }
-            displayName = sanitizeName(metadata?.first ?: source.lastPathSegment ?: "archivo")
+
+            displayName = sanitizeName(originalName)
             val mime = resolver.getType(source) ?: "application/octet-stream"
+
             val collection = when {
                 mime.startsWith("image/") -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                 mime.startsWith("video/") -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                 else -> MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             }
+
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/$folder")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
-            target = resolver.insert(collection, values) ?: error("Android no permitió crear el archivo de destino")
+
+            target = resolver.insert(collection, values)
+                ?: error("Android no permitió crear el archivo de destino")
+
             val sourceDigest = MessageDigest.getInstance("SHA-256")
             var copied = 0L
+
             resolver.openInputStream(source)?.use { input ->
-                resolver.openOutputStream(target!!, "w")?.use { output ->
+                resolver.openOutputStream(target, "w")?.use { output ->
                     val inBuf = BufferedInputStream(input)
                     val outBuf = BufferedOutputStream(output)
                     val buffer = ByteArray(DEFAULT_BUFFER_SIZE * 8)
@@ -162,12 +201,14 @@ class MainActivity : Activity() {
                     outBuf.flush()
                 } ?: error("No se pudo abrir el destino")
             } ?: error("La aplicación de origen no permitió leer el archivo")
-            if (metadata?.second != null && metadata.second >= 0 && copied != metadata.second) {
-                error("Tamaño incompleto: $copied de ${metadata.second} bytes")
+
+            if (originalSize >= 0 && copied != originalSize) {
+                error("Tamaño incompleto: $copied de $originalSize bytes")
             }
+
             val expectedHash = sourceDigest.digest()
             val outputDigest = MessageDigest.getInstance("SHA-256")
-            resolver.openInputStream(target!!)?.use { input ->
+            resolver.openInputStream(target)?.use { input ->
                 val buffer = ByteArray(DEFAULT_BUFFER_SIZE * 8)
                 while (true) {
                     val n = input.read(buffer)
@@ -175,9 +216,18 @@ class MainActivity : Activity() {
                     outputDigest.update(buffer, 0, n)
                 }
             } ?: error("No se pudo verificar la copia")
-            if (!MessageDigest.isEqual(expectedHash, outputDigest.digest())) error("La verificación SHA-256 no coincide")
-            val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-            if (resolver.update(target!!, done, null, null) != 1) error("No se pudo finalizar la copia")
+
+            if (!MessageDigest.isEqual(expectedHash, outputDigest.digest())) {
+                error("La verificación SHA-256 no coincide")
+            }
+
+            val done = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            if (resolver.update(target, done, null, null) != 1) {
+                error("No se pudo finalizar la copia")
+            }
+
             CopyResult(true, displayName)
         } catch (t: Throwable) {
             target?.let { runCatching { contentResolver.delete(it, null, null) } }
@@ -186,8 +236,12 @@ class MainActivity : Activity() {
     }
 
     private fun sanitizeName(input: String): String {
-        val cleaned = input.substringAfterLast('/').replace(Regex("[\\u0000-\\u001F\\\\/:*?\"<>|]"), "_").trim()
-        return cleaned.take(180).ifBlank { "archivo_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}" }
+        val cleaned = input.substringAfterLast('/')
+            .replace(Regex("[\\u0000-\\u001F\\\\/:*?\"<>|]"), "_")
+            .trim()
+        return cleaned.take(180).ifBlank {
+            "archivo_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}"
+        }
     }
 
     override fun onDestroy() {
